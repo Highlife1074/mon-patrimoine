@@ -1066,8 +1066,14 @@
           const quantity = num(r[qteCol]) || 0;
           const costBasis = pruCol >= 0 ? num(r[pruCol]) || 0 : 0;
           let lastPrice = NaN;
+          // Export « Portefeuille » Degiro : « Valeur locale » contient la devise (« USD ») et le montant est dans la colonne
+          // suivante, sans en-tête (ou « USD 25144,00 » dans la même case)
+          let devise = deviseCol >= 0 && r[deviseCol] ? String(r[deviseCol]).trim() : "";
+          let valRaw = valeurCol >= 0 ? r[valeurCol] : "";
+          const code = typeof valRaw === "string" ? valRaw.trim().match(/^([A-Z]{3})\b\s*(.*)$/) : null;
+          if (code) { devise ||= code[1]; valRaw = code[2] !== "" ? code[2] : r[valeurCol + 1]; }
           if (valeurCol >= 0 && quantity) {
-            const valeur = num(r[valeurCol]);
+            const valeur = num(valRaw);
             if (!isNaN(valeur)) lastPrice = valeur / quantity;
           }
           if (isNaN(lastPrice) && coursCol >= 0) lastPrice = num(r[coursCol]);
@@ -1083,7 +1089,7 @@
             quantity,
             costBasis,
             lastPrice: isFinite(lastPrice) ? lastPrice : 0,
-            currency: deviseCol >= 0 && r[deviseCol] ? String(r[deviseCol]) : "EUR",
+            currency: devise || "EUR",
             category: known?.category || "Non classé",
             sector: known?.sector || "Non classé",
           };
