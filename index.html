@@ -2207,7 +2207,7 @@
       );
     }
 
-   function TransfersTab({ transfers, onAdd, onValidate, onUnlink, recurring, onAddRecurring, onToggleRecurring, onDeleteRecurring }) {
+   function TransfersTab({ transfers, onAdd, onValidate, onUnlink, onRetro, recurring, onAddRecurring, onToggleRecurring, onDeleteRecurring }) {
       const t = useTheme();
       const isMobile = useIsMobile();
       const [sourceAccountId, setSourceAccountId] = useState("externe");
@@ -2312,7 +2312,7 @@
                   </div>
                   <div className="text-xs mt-2" style={{ color: t.textMuted }}>
                     Départ {fmtDate(tr.departureDate)}{tr.arrivalDate ? ` · arrivée ${fmtDate(tr.arrivalDate)}` : ""}
-                    {tr.status === "valide" && (tr.consumedMonthly ? " · inclus dans un point mensuel" : " · en attente du point mensuel")}
+                    {tr.status === "valide" && (tr.horsHistorique ? " · hors historique" : tr.consumedMonthly ? " · inclus dans un point mensuel" : " · en attente du point mensuel")}
                   </div>
                   {tr.status === "attente" && (
                     <div className="flex items-center gap-2 mt-2">
@@ -2329,6 +2329,10 @@
                   {tr.status === "valide" && tr.consumedMonthly && (
                     <button onClick={() => onUnlink(tr.id)} className="text-xs px-3 py-2 rounded-lg mt-2"
                       style={{ border: `1px solid ${t.border}`, color: t.textMuted }}>Rendre disponible</button>
+                  )}
+                  {tr.status === "valide" && tr.horsHistorique && (
+                    <button onClick={() => onRetro(tr.id)} className="text-xs px-3 py-2 rounded-lg mt-2"
+                      style={{ border: `1px solid ${t.border}`, color: t.textMuted }}>Intégrer à l'historique</button>
                   )}
                 </div>
               ))}
@@ -2362,8 +2366,8 @@
                       {tr.arrivalDate ? fmtDate(tr.arrivalDate) : "—"}
                       {tr.status === "valide" && (
                         <div className="mt-1 flex flex-col gap-0.5" style={{ fontSize: "10px" }}>
-                          <span style={{ color: tr.consumedMonthly ? t.textMuted : t.accent }}>
-                            {tr.consumedMonthly ? "✔ inclus mensuel" : "• attente mensuel"}
+                          <span style={{ color: tr.consumedMonthly || tr.horsHistorique ? t.textMuted : t.accent }}>
+                            {tr.horsHistorique ? "– hors historique" : tr.consumedMonthly ? "✔ inclus mensuel" : "• attente mensuel"}
                           </span>
                         </div>
                       )}
@@ -2386,6 +2390,12 @@
                             <Check size={12} /> Confirmer arrivée
                           </button>
                         </div>
+                      )}
+                      {tr.status === "valide" && tr.horsHistorique && (
+                        <button onClick={() => onRetro(tr.id)} className="text-xs px-2 py-1 rounded"
+                          style={{ border: `1px solid ${t.border}`, color: t.textMuted }}>
+                          Intégrer à l'historique
+                        </button>
                       )}
                       {tr.status === "valide" && tr.consumedMonthly && (
                         <button
@@ -3393,6 +3403,35 @@ Méthode de calcul de l'application :
       }
       if (!tx.note) return null;
       return <p className="text-xs italic pb-2 md:pl-14 break-words" style={{ color: t.textMuted }}>💬 {tx.note}</p>;
+    }
+
+    // Virement daté d'une période déjà couverte par un point mensuel : on demande s'il faut corriger l'historique
+    function RetroTransferPrompt({ prompt, onIntegrate, onExclude, onCancel }) {
+      const t = useTheme();
+      const { tr, snap, date } = prompt;
+      const mois = new Date(`${snap.periode || periodeFromDate(snap.date)}-15`).toLocaleDateString("fr-FR", { month: "long", year: "numeric" });
+      const btn = (primary) => ({ background: primary ? t.accent : t.panelAlt, color: primary ? t.onAccent : t.text, border: `1px solid ${primary ? t.accent : t.border}` });
+      return (
+        <div className="fixed inset-0 z-50 flex items-end md:items-center justify-center p-3" style={{ background: "rgba(0,0,0,0.55)" }} onClick={onCancel}>
+          <div className="w-full max-w-lg rounded-2xl p-5 max-h-[85vh] overflow-y-auto" style={{ background: t.panel, border: `1px solid ${t.border}`, boxShadow: t.shadow }} onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-base font-semibold mb-1" style={{ color: t.text }}>Virement sur une période déjà enregistrée</h3>
+            <p className="text-sm mb-3" style={{ color: t.textMuted }}>
+              « {tr.label} » ({fmtEUR(tr.amount)}, {transferAccountName(tr.sourceAccountId)} → {transferAccountName(tr.destinationAccountId)}) est daté du{" "}
+              <b style={{ color: t.text }}>{new Date(date).toLocaleDateString("fr-FR")}</b>, une période déjà couverte par le point mensuel de <b style={{ color: t.text }}>{mois}</b> (relevé du {new Date(snap.date).toLocaleDateString("fr-FR")}).
+              Faut-il le prendre en compte dans l'historique passé ?
+            </p>
+            <div className="rounded-xl p-3 mb-4 text-xs space-y-1" style={{ background: t.panelAlt, border: `1px solid ${t.border}`, color: t.textMuted }}>
+              <div><b style={{ color: t.text }}>Oui</b> : il est ajouté aux mouvements de {mois}. Les versements, le gain de placement et le gain lié aux revenus de ce mois sont recalculés (les soldes du relevé ne changent pas).</div>
+              <div><b style={{ color: t.text }}>Non</b> : l'historique reste tel quel et le virement n'est compté dans aucun point mensuel (à choisir s'il est déjà pris en compte, par exemple dans un relevé importé).</div>
+            </div>
+            <div className="flex flex-col gap-2">
+              <button onClick={onIntegrate} className="w-full py-2.5 rounded-xl text-sm font-medium" style={btn(true)}>Oui, l'intégrer à l'historique de {mois}</button>
+              <button onClick={onExclude} className="w-full py-2.5 rounded-xl text-sm" style={btn(false)}>Non, ne pas modifier l'historique</button>
+              <button onClick={onCancel} className="w-full py-2 rounded-xl text-xs" style={{ color: t.textMuted }}>Annuler</button>
+            </div>
+          </div>
+        </div>
+      );
     }
 
     function CategoryPrompt({ prompt, onOnlyThis, onRemember, onApplyAll }) {
@@ -5276,11 +5315,63 @@ Méthode de calcul de l'application :
         });
       }, [recurringTransfers]);
 
-      const handleAddTransfer = (tr) => setTransfers((trs) => [...trs, tr]);
-      const handleValidateTransfer = (id, arrivalDate) =>
-        setTransfers((trs) => trs.map((tr) => (tr.id === id ? { ...tr, status: "valide", arrivalDate } : tr)));
-      const handleUnlinkTransfer = (id) =>
-        setTransfers((trs) => trs.map((tr) => (tr.id === id ? { ...tr, consumedMonthly: false } : tr)));
+      // Point mensuel (effectif) qui couvre une date : le premier relevé daté de ce jour ou après
+      const snapshotCovering = (iso) => {
+        const day = iso.slice(0, 10);
+        return [...monthly]
+          .filter((m) => m.source === "csv" || m.date > seedEnd)
+          .sort((a, b) => new Date(a.date) - new Date(b.date))
+          .find((m) => m.date.slice(0, 10) >= day) || null;
+      };
+      const [retroPrompt, setRetroPrompt] = useState(null);
+      const askRetro = (tr, date) => {
+        const snap = snapshotCovering(date);
+        if (!snap) return false;
+        setRetroPrompt({ tr, snap, date });
+        return true;
+      };
+      const handleAddTransfer = (tr) => {
+        // Un virement daté avant le dernier point mensuel est forcément déjà passé : on le considère reçu à cette date
+        if (askRetro({ ...tr, status: "valide", arrivalDate: tr.departureDate, isNew: true }, tr.departureDate)) return;
+        setTransfers((trs) => [...trs, tr]);
+      };
+      const handleValidateTransfer = (id, arrivalDate) => {
+        const tr = transfers.find((x) => x.id === id);
+        if (tr && askRetro({ ...tr, status: "valide", arrivalDate }, arrivalDate)) return;
+        setTransfers((trs) => trs.map((x) => (x.id === id ? { ...x, status: "valide", arrivalDate } : x)));
+      };
+      const handleRetroTransfer = (id) => {
+        const tr = transfers.find((x) => x.id === id);
+        if (tr) askRetro(tr, tr.arrivalDate || tr.departureDate);
+      };
+      const resolveRetro = (integrate) => {
+        const { tr, snap } = retroPrompt;
+        const { isNew, ...base } = tr;
+        const final = integrate
+          ? { ...base, consumedMonthly: true, horsHistorique: false }
+          : { ...base, consumedMonthly: false, horsHistorique: true };
+        setTransfers((trs) => (isNew ? [...trs, final] : trs.map((x) => (x.id === final.id ? final : x))));
+        if (integrate) {
+          setMonthly((ms) => ms.map((m) => {
+            if (m.id !== snap.id) return m;
+            const flows = { ...(m.flows || {}) };
+            transferToFlows(final).forEach((f) => { flows[f.accountId] = (flows[f.accountId] || 0) + f.amount; });
+            return { ...m, flows, transferIds: [...new Set([...(m.transferIds || []), final.id])] };
+          }));
+        }
+        setRetroPrompt(null);
+      };
+      const handleUnlinkTransfer = (id) => {
+        const tr = transfers.find((x) => x.id === id);
+        // On retire aussi le virement des mouvements du point mensuel, sinon il serait compté deux fois
+        if (tr) setMonthly((ms) => ms.map((m) => {
+          if (!(m.transferIds || []).includes(id)) return m;
+          const flows = { ...(m.flows || {}) };
+          transferToFlows(tr).forEach((f) => { flows[f.accountId] = (flows[f.accountId] || 0) - f.amount; });
+          return { ...m, flows, transferIds: m.transferIds.filter((x) => x !== id) };
+        }));
+        setTransfers((trs) => trs.map((x) => (x.id === id ? { ...x, consumedMonthly: false } : x)));
+      };
       const handleAddRecurring = (rt) => setRecurringTransfers((rts) => [...rts, rt]);
       const handleToggleRecurring = (id) => setRecurringTransfers((rts) => rts.map((rt) => (rt.id === id ? { ...rt, active: !rt.active } : rt)));
       const handleDeleteRecurring = (id) => setRecurringTransfers((rts) => rts.filter((rt) => rt.id !== id));
@@ -5301,7 +5392,7 @@ Méthode de calcul de l'application :
       }, [loaded, monthly, transfers]);
 
       const pendingMonthlyTransfers = useMemo(
-        () => transfers.filter((tr) => tr.status === "valide" && !tr.consumedMonthly),
+        () => transfers.filter((tr) => tr.status === "valide" && !tr.consumedMonthly && !tr.horsHistorique),
         [transfers]
       );
 
@@ -5330,7 +5421,7 @@ Méthode de calcul de l'application :
         
         // On évite les doubles comptages : un virement intégré à un point mensuel est déjà dans ses flux
         const transferFlows = transfers
-          .filter((tr) => tr.status === "valide" && !tr.consumedMonthly)
+          .filter((tr) => tr.status === "valide" && !tr.consumedMonthly && !tr.horsHistorique)
           .flatMap(transferToFlows);
 
         return [
@@ -5738,6 +5829,7 @@ Méthode de calcul de l'application :
                     onAdd={handleAddTransfer}
                     onValidate={handleValidateTransfer}
                     onUnlink={handleUnlinkTransfer}
+                    onRetro={handleRetroTransfer}
                     recurring={recurringTransfers}
                     onAddRecurring={handleAddRecurring}
                     onToggleRecurring={handleToggleRecurring}
@@ -5792,6 +5884,11 @@ Méthode de calcul de l'application :
           )}
 
           <ClaudeChat open={chatOpen} onClose={() => setChatOpen(false)} seed={chatSeed} context={chatContext} uid={auth.currentUser?.uid} />
+
+          {retroPrompt && (
+            <RetroTransferPrompt prompt={retroPrompt} onIntegrate={() => resolveRetro(true)}
+              onExclude={() => resolveRetro(false)} onCancel={() => setRetroPrompt(null)} />
+          )}
 
           <MonthlySnapshotModal
             key={monthlyModalKey}
