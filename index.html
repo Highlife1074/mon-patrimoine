@@ -2651,6 +2651,28 @@
         setInfo("");
         setDetectedPositions([]);
         try {
+          // Relevé bancaire (LCL en PDF ou CSV, Revolut en PDF) : la valeur du compte est le solde de fin du relevé
+          const isPdf = /\.pdf$/i.test(file.name);
+          if (isPdf || (/\.(csv|txt)$/i.test(file.name) && isLclCsv(await readTextFile(file)))) {
+            let solde = null, label = "", fin = null;
+            if (isPdf) {
+              const pages = await readPdfPages(file);
+              if (isRevolutPdf(pages)) { solde = parseRevolutPdfPages(pages).cloture; label = "Relevé Revolut"; }
+              else {
+                const r = parseLclPages(pages);
+                if (!r.ops.length && r.nouveauSolde === null) throw new Error("relevé non reconnu (relevés de compte LCL ou Revolut en PDF)");
+                solde = r.nouveauSolde; label = "Relevé LCL"; fin = r.ops[r.ops.length - 1]?.d;
+              }
+            } else {
+              const r = parseLclCsv(await readTextFile(file));
+              solde = r.nouveauSolde; label = "Export LCL"; fin = r.ops[r.ops.length - 1]?.d;
+            }
+            if (solde === null || solde === undefined) throw new Error("solde de fin introuvable dans ce relevé");
+            setCsvData(null);
+            onChange(Math.round(solde));
+            setInfo(`${label} · solde de fin ${fmtEURcents(solde)}${fin ? ` (dernière opération le ${new Date(fin).toLocaleDateString("fr-FR")})` : ""}`);
+            return;
+          }
           const parsed = await readFileAsRows(file);
           if (!parsed.headers || parsed.headers.length === 0) throw new Error("fichier vide ou illisible");
           const guess = parsed.headers.findIndex((h) => /valo|valeur|montant/i.test(h));
@@ -2727,11 +2749,14 @@
             <div className="mt-2 space-y-2">
               <input
                 type="file"
-                accept=".csv,.txt,.tsv,.xlsx,.xls"
+                accept=".csv,.txt,.tsv,.xlsx,.xls,.pdf"
                 onChange={(e) => e.target.files[0] && handleFile(e.target.files[0])}
                 className="text-xs"
                 style={{ color: t.text }}
               />
+              {CASH_ACCOUNTS.includes(account.id) && (
+                <p className="text-[10px]" style={{ color: t.textMuted }}>Relevé {account.id === "lcl" ? "LCL (PDF ou CSV)" : "Revolut (PDF)"} : le solde de fin est repris.</p>
+              )}
               {fileError && <p className="text-xs" style={{ color: t.loss }}>{fileError}</p>}
               {csvData && (
                 <div className="space-y-2">
