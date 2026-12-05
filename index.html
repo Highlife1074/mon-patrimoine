@@ -856,6 +856,42 @@
       return { ops, ancienSolde, nouveauSolde, holders: [...holders], account };
     }
 
+    // Export CSV LCL (espace client → Télécharger les opérations) : pas d'en-tête, séparateur « ; ».
+    // 1re et dernière lignes : date;solde;;n° de compte. Opérations : date;montant;type;;libellé débit;libellé crédit;;catégorie
+    const LCL_CSV_SOLDE_RE = /^(\d{2})\/(\d{2})\/(\d{4});(-?[\d\s]+(?:,\d+)?);;(\d{5}\s*\w+)\s*$/;
+    const isLclCsv = (text) => {
+      const lines = text.replace(/^(\uFEFF|ï»¿)/, "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      return lines.length >= 2 && LCL_CSV_SOLDE_RE.test(lines[0]) && /^\d{2}\/\d{2}\/\d{4};/.test(lines[1]);
+    };
+    function parseLclCsv(text) {
+      const lines = text.replace(/^(\uFEFF|ï»¿)/, "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const num = (v) => Number(String(v).replace(/\s/g, "").replace(",", "."));
+      const ops = [];
+      let ancienSolde = null, nouveauSolde = null, account = null;
+      lines.forEach((line, i) => {
+        const solde = line.match(LCL_CSV_SOLDE_RE);
+        if (solde) {
+          // N° « 00411 077164S » : on garde le numéro de compte sans zéros de tête, comme sur le relevé PDF (« 77164 S »)
+          account ||= solde[5].split(/\s+/).pop().replace(/\D/g, "").replace(/^0+/, "") || null;
+          if (i === 0) ancienSolde = num(solde[4]); else nouveauSolde = num(solde[4]);
+          return;
+        }
+        const c = line.split(";");
+        const m = c[0]?.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+        if (!m || c[1] === undefined || c[1] === "" || isNaN(num(c[1]))) return;
+        const label = (c[4] || c[5] || c[2] || "").replace(/\s+/g, " ").trim();
+        if (!label) return;
+        ops.push({ d: `${m[3]}-${m[2]}-${m[1]}`, label, amt: num(c[1]), details: [] });
+      });
+      return { ops, ancienSolde, nouveauSolde, holders: [], account };
+    }
+    // Texte d'un fichier : UTF-8, sinon Windows-1252 (exports bancaires français)
+    async function readTextFile(file) {
+      const buf = await file.arrayBuffer();
+      try { return new TextDecoder("utf-8", { fatal: true }).decode(buf); }
+      catch { return new TextDecoder("windows-1252").decode(buf); }
+    }
+
     // Libellé lisible : sans le préfixe CB ni la date d'achat ; le libellé SEPA détaillé est gardé à part
     function lclTransactions(parsed, rules) {
       const seen = new Map();
@@ -3313,12 +3349,12 @@ Méthode de calcul de l'application :
             <span className="flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium" style={{ background: t.accent, color: t.onAccent }}>
               <Upload size={15} /> Importer des relevés
             </span>
-            <span className="text-xs" style={{ color: t.textMuted }}>Revolut (PDF, Excel ou CSV) ou LCL (PDF) · plusieurs fichiers possibles · les opérations déjà importées sont ignorées</span>
+            <span className="text-xs" style={{ color: t.textMuted }}>Revolut (PDF, Excel ou CSV) ou LCL (PDF ou CSV) · plusieurs fichiers possibles · les opérations déjà importées sont ignorées</span>
             <input type="file" multiple accept=".csv,.txt,.tsv,.xlsx,.xls,.pdf" className="hidden" disabled={loading}
               onChange={(e) => { const fs = [...e.target.files]; e.target.value = ""; fs.length && handleFiles(fs); }} />
           </label>
           <p className="text-xs mt-2" style={{ color: t.textMuted }}>
-            Revolut : Compte → ⋯ → Relevé (PDF ou Excel), un par compte — joint compris. LCL : relevé de compte mensuel en PDF (espace client → Mes documents).
+            Revolut : Compte → ⋯ → Relevé (PDF ou Excel), un par compte — joint compris. LCL : relevé de compte mensuel en PDF (espace client → Mes documents) ou export CSV des opérations.
             Les catégories sont devinées depuis le libellé ; quand vous en corrigez une, l'app vous demande s'il faut l'étendre aux opérations semblables.
           </p>
           {loading && <p className="text-xs mt-1" style={{ color: t.textMuted }}>Lecture…</p>}
@@ -5136,9 +5172,9 @@ Méthode de calcul de l'application :
               if (parsed.ecarts) warnings.push(`${file.name} : ${parsed.ecarts} ligne${parsed.ecarts > 1 ? "s" : ""} ne retombe${parsed.ecarts > 1 ? "nt" : ""} pas sur le solde affiché — vérifiez-les`);
               else controles++;
               batches.push(revolutPdfTransactions(parsed, budgetRules));
-            } else if (pdfPages) {
-              const parsed = parseLclPages(pdfPages);
-              if (!parsed.ops.length) throw new Error("aucune opération trouvée (seuls les relevés de compte LCL en PDF sont reconnus)");
+            } else if (pdfPages || /\.(csv|txt)$/i.test(file.name) && isLclCsv(await readTextFile(file))) {
+              const parsed = pdfPages ? parseLclPages(pdfPages) : parseLclCsv(await readTextFile(file));
+              if (!parsed.ops.length) throw new Error("aucune opération trouvée (relevés de compte LCL en PDF ou CSV)");
               const total = parsed.ancienSolde + parsed.ops.reduce((s, o) => s + o.amt, 0);
               if (parsed.ancienSolde !== null && parsed.nouveauSolde !== null && Math.abs(total - parsed.nouveauSolde) > 0.01) {
                 warnings.push(`${file.name} : le total lu (${fmtEURcents(total)}) ne retombe pas sur le solde du relevé (${fmtEURcents(parsed.nouveauSolde)}) — vérifiez ses opérations`);
@@ -5167,7 +5203,7 @@ Méthode de calcul de l'application :
         if (dup) parts.push(`${dup} déjà importée${dup > 1 ? "s" : ""} (ignorée${dup > 1 ? "s" : ""}, catégories conservées)`);
         if (settled.size) parts.push(`${settled.size} opération${settled.size > 1 ? "s" : ""} en attente finalisée${settled.size > 1 ? "s" : ""}`);
         if (recat.size) parts.push(`${recat.size} catégorie${recat.size > 1 ? "s" : ""} automatique${recat.size > 1 ? "s" : ""} mise${recat.size > 1 ? "s" : ""} à jour`);
-        if (controles) parts.push(`soldes vérifiés sur ${controles} relevé${controles > 1 ? "s" : ""} PDF ✓`);
+        if (controles) parts.push(`soldes vérifiés sur ${controles} relevé${controles > 1 ? "s" : ""} ✓`);
         if (skippedCurrency) parts.push(`${skippedCurrency} hors euros ignorée${skippedCurrency > 1 ? "s" : ""}`);
         if (skippedState) parts.push(`${skippedState} annulée${skippedState > 1 ? "s" : ""} ignorée${skippedState > 1 ? "s" : ""}`);
         // Analyse du dernier mois terminé couvert par ces relevés
