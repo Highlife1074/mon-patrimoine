@@ -1091,6 +1091,110 @@
         .filter((p) => p.quantity);
     }
 
+    // ================== DEGIRO : export « Compte » (mouvements d'espèces) ==================
+    // Colonnes : Date | Heure | Date de valeur | Produit | Code ISIN | Description | FX | Mouvements (devise, montant) | Solde (devise, montant) | ID Ordre
+    const isDegiroAccount = (headers) => headers.some((h) => /id ordre|order id/i.test(h)) && headers.some((h) => /isin/i.test(h));
+    const DEGIRO_TRADE_RE = /^(Achat|Vente|Buy|Sell)\s+([\d\s.,]+?)\s+(.+?)@([\d\s.,]+)\s+([A-Z]{3})/i;
+    function degiroDate(v) {
+      if (typeof v === "number") return new Date(Math.round((v - 25569) * 86400000)).toISOString().slice(0, 10);
+      const m = String(v || "").match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})/);
+      return m ? `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}` : null;
+    }
+    function parseDegiroAccount(headers, rows) {
+      const find = (re) => headers.findIndex((h) => re.test(h));
+      const c = {
+        date: find(/^date$/i), heure: find(/heure|time/i), produit: find(/produit|product/i), isin: find(/isin/i),
+        desc: find(/description/i), mvt: find(/mouvement|variation|change$/i), solde: find(/solde|balance/i), ordre: find(/id ordre|order id/i),
+      };
+      if (c.date < 0 || c.desc < 0 || c.mvt < 0) throw new Error("export Degiro « Compte » non reconnu");
+      const lignes = rows.map((r) => ({
+        d: degiroDate(r[c.date]), h: String(r[c.heure] ?? ""), produit: String(r[c.produit] ?? "").trim(), isin: String(r[c.isin] ?? "").trim(),
+        desc: String(r[c.desc] ?? "").trim(), cur: String(r[c.mvt] ?? "").trim(), amt: num(r[c.mvt + 1]),
+        soldeCur: c.solde >= 0 ? String(r[c.solde] ?? "").trim() : "", solde: c.solde >= 0 ? num(r[c.solde + 1]) : NaN,
+        ordre: c.ordre >= 0 ? String(r[c.ordre] ?? "").trim() : "",
+      })).filter((l) => l.d);
+      const ops = [];
+      // Ordres : une ou plusieurs exécutions, leur change en euros et leurs frais partagent le même ID Ordre
+      const ordres = new Map();
+      lignes.filter((l) => l.ordre).forEach((l) => { if (!ordres.has(l.ordre)) ordres.set(l.ordre, []); ordres.get(l.ordre).push(l); });
+      ordres.forEach((ls, ordre) => {
+        const parIsin = new Map();
+        ls.forEach((l) => {
+          const m = l.desc.match(DEGIRO_TRADE_RE);
+          if (!m) return;
+          const k = l.isin || m[3];
+          if (!parIsin.has(k)) parIsin.set(k, { isin: l.isin || null, name: m[3].trim(), cur: m[5].toUpperCase(), qty: 0, local: 0, sens: /^(achat|buy)/i.test(m[1]) ? "achat" : "vente", d: l.d, h: l.h });
+          const o = parIsin.get(k);
+          o.qty += num(m[2]) || 0;
+          o.local += Math.abs(isNaN(l.amt) ? num(m[2]) * num(m[4]) : l.amt);
+        });
+        const fees = ls.filter((l) => /frais|fee|commission/i.test(l.desc) && l.cur === "EUR" && !isNaN(l.amt)).reduce((x, l) => x + l.amt, 0);
+        const changeEur = ls.filter((l) => /change/i.test(l.desc) && l.cur === "EUR" && !isNaN(l.amt)).reduce((x, l) => x + l.amt, 0);
+        const totalLocal = [...parIsin.values()].reduce((x, o) => x + o.local, 0);
+        [...parIsin.values()].forEach((o, i) => {
+          const signe = o.sens === "achat" ? -1 : 1;
+          const eur = o.cur === "EUR" ? signe * o.local : totalLocal ? changeEur * (o.local / totalLocal) : null;
+          ops.push({
+            id: `${ordre}|${o.isin || o.name}`, d: o.d, h: o.h, type: o.sens, isin: o.isin, name: o.name, qty: o.qty,
+            price: o.qty ? o.local / o.qty : 0, cur: o.cur, eur: eur === null ? null : Math.round(eur * 100) / 100,
+            fees: i === 0 ? Math.round(fees * 100) / 100 : 0,
+          });
+        });
+      });
+      // Hors ordres : intérêts, dividendes, dépôts… (les transferts internes « Cash Sweep » / flatexDEGIRO Bank sont ignorés)
+      const vus = new Map();
+      lignes.filter((l) => !l.ordre && !isNaN(l.amt) && l.amt !== 0).forEach((l) => {
+        if (/cash sweep|flatex\s*degiro bank|compte esp[eè]ces/i.test(l.desc)) return;
+        const type = /int[ée]r[êe]t/i.test(l.desc) ? "interets" : /imp[ôo]t|retenue|taxe|tax/i.test(l.desc) ? "taxe"
+          : /dividend/i.test(l.desc) ? "dividende" : /d[ée]p[ôo]t|deposit|versement/i.test(l.desc) ? "depot"
+          : /retrait|withdrawal/i.test(l.desc) ? "retrait" : /frais|fee|connexion|abonnement/i.test(l.desc) ? "frais" : "autre";
+        const base = `${l.d}|${l.h}|${l.desc}|${l.cur}|${l.amt}`;
+        const n = (vus.get(base) || 0) + 1;
+        vus.set(base, n);
+        ops.push({
+          id: hashStr(`${base}|${n}`), d: l.d, h: l.h, type, isin: l.isin || null, name: l.produit || l.desc, qty: 0, price: 0,
+          cur: l.cur || "EUR", eur: l.cur === "EUR" ? Math.round(l.amt * 100) / 100 : null, fees: 0, desc: l.desc,
+        });
+      });
+      // Solde espèces en euros le plus récent
+      const dernier = lignes.filter((l) => l.soldeCur === "EUR" && !isNaN(l.solde)).sort((a, b) => (b.d + b.h).localeCompare(a.d + a.h))[0];
+      const ds = lignes.map((l) => l.d).sort();
+      return { ops, cash: dernier ? { d: dernier.d, eur: dernier.solde } : null, from: ds[0], to: ds[ds.length - 1] };
+    }
+    function mergeDegiroHistory(prev, ops) {
+      const ids = new Set(prev.map((o) => o.id));
+      const fresh = ops.filter((o) => !ids.has(o.id));
+      return { history: [...prev, ...fresh].sort((a, b) => (b.d + b.h).localeCompare(a.d + a.h)), fresh: fresh.length };
+    }
+    // Positions reconstituées à partir des achats et ventes (PRU moyen pondéré, dans la devise du titre).
+    // Une vente de titres non achetés dans l'historique veut dire qu'il ne remonte pas à l'ouverture du compte.
+    function degiroPositions(history, existing, accountId) {
+      const lignes = new Map(), manquants = new Set();
+      [...history].filter((o) => o.type === "achat" || o.type === "vente")
+        .sort((a, b) => (a.d + a.h).localeCompare(b.d + b.h))
+        .forEach((o) => {
+          const k = o.isin || o.name;
+          if (!lignes.has(k)) lignes.set(k, { isin: o.isin, name: o.name, cur: o.cur, qty: 0, cost: 0, last: o.price });
+          const p = lignes.get(k);
+          p.last = o.price; p.name = o.name;
+          if (o.type === "achat") { p.qty += o.qty; p.cost += o.qty * o.price; return; }
+          if (o.qty > p.qty + 1e-6) { manquants.add(o.name); p.qty = 0; p.cost = 0; return; }
+          p.cost -= p.qty ? p.cost * (o.qty / p.qty) : 0;
+          p.qty -= o.qty;
+        });
+      const positions = [...lignes.values()].filter((p) => p.qty > 1e-6).map((p, i) => {
+        const ticker = p.isin || p.name.split(" ")[0].toUpperCase().slice(0, 12);
+        const avant = existing.find((x) => x.accountId === accountId && x.ticker === ticker);
+        const known = KNOWN_SECURITIES[ticker];
+        return {
+          id: `${accountId}-degiro-${ticker}`, accountId, ticker, name: avant?.name || p.name, quantity: Math.round(p.qty * 1e6) / 1e6,
+          costBasis: Math.round((p.cost / p.qty) * 10000) / 10000, lastPrice: avant?.lastPrice || p.last, currency: p.cur,
+          category: avant?.category || known?.category || "Non classé", sector: avant?.sector || known?.sector || "Non classé",
+        };
+      });
+      return { positions, manquants: [...manquants] };
+    }
+
     const fmtEUR = (v) => new Intl.NumberFormat("fr-FR", { style: "currency", currency: "EUR", maximumFractionDigits: 0 }).format(v || 0);
     const fmtEURcents = (v) => new Intl.NumberFormat("fr-FR", { style: "currency", currency: "EUR", maximumFractionDigits: 2 }).format(v || 0);
     const fmtPct = (v) => `${v >= 0 ? "+" : ""}${(v * 100).toFixed(1)} %`;
@@ -1691,7 +1795,7 @@
       );
     }
 
-    function PositionsImport({ onImport }) {
+    function PositionsImport({ onImport, onImportDegiro }) {
       const t = useTheme();
       const isMobile = useIsMobile();
       const [open, setOpen] = useState(!isMobile);
@@ -1699,14 +1803,22 @@
       const [loading, setLoading] = useState(false);
       const [error, setError] = useState("");
       const [info, setInfo] = useState("");
+      const [warn, setWarn] = useState("");
 
       const handleFile = async (file) => {
         setLoading(true);
         setError("");
         setInfo("");
+        setWarn("");
         try {
           const { headers, rows } = await readFileAsRows(file);
           if (!headers || headers.length === 0) throw new Error("fichier vide ou illisible");
+          if (isDegiroAccount(headers)) {
+            const r = onImportDegiro(parseDegiroAccount(headers, rows), accountId);
+            setInfo(r.info); setWarn(r.warn || "");
+            setLoading(false);
+            return;
+          }
           const newPositions = parsePositionsFromRows(headers, rows, accountId);
           if (!newPositions.length) throw new Error("aucune ligne de position reconnue dans ce fichier (colonne quantité introuvable ou vide)");
           onImport(accountId, newPositions);
@@ -1741,7 +1853,7 @@
               </select>
             </div>
             <div>
-              <label className="text-xs block mb-1" style={{ color: t.textMuted }}>Fichier de positions (CSV/TSV/XLSX)</label>
+              <label className="text-xs block mb-1" style={{ color: t.textMuted }}>Fichier de positions ou export Degiro « Compte » (CSV/XLSX)</label>
               <input
                 type="file"
                 accept=".csv,.txt,.tsv,.xlsx,.xls"
@@ -1756,9 +1868,72 @@
           <p className="text-xs mt-2" style={{ color: t.textMuted }}>
             Remplace les positions déjà importées pour ce compte — les autres comptes ne sont pas touchés. Les lignes
             importées arrivent en catégorie/secteur « Non classé » : à préciser dans le tableau ci-dessous.
+            Export Degiro « Compte » (Boîte de réception → Compte) : ajoute les opérations à l'historique et recalcule les positions
+            si l'historique remonte à l'ouverture du compte.
           </p>
           {info && <p className="text-xs mt-1" style={{ color: t.gain }}>{info}</p>}
+          {warn && <p className="text-xs mt-1" style={{ color: t.accent }}>{warn}</p>}
           {error && <p className="text-xs mt-1" style={{ color: t.loss }}>{error}</p>}
+        </div>
+      );
+    }
+
+    // Historique des opérations Degiro (achats, ventes, frais, intérêts, dividendes…)
+    const DEGIRO_TYPES = { achat: "Achat", vente: "Vente", interets: "Intérêts", dividende: "Dividende", taxe: "Impôt / taxe", depot: "Dépôt", retrait: "Retrait", frais: "Frais", autre: "Autre" };
+    function DegiroHistory({ history, onClear }) {
+      const t = useTheme();
+      const [all, setAll] = useState(false);
+      const somme = (f) => history.reduce((x, o) => x + (f(o) || 0), 0);
+      const frais = somme((o) => o.fees) + somme((o) => (o.type === "frais" ? o.eur : 0));
+      const interets = somme((o) => (o.type === "interets" ? o.eur : 0));
+      const dividendes = somme((o) => (o.type === "dividende" || o.type === "taxe" ? o.eur : 0));
+      const ds = history.map((o) => o.d).sort();
+      const shown = all ? history : history.slice(0, 50);
+      const fmtNb = (v, d = 2) => new Intl.NumberFormat("fr-FR", { maximumFractionDigits: d }).format(v);
+      return (
+        <div className="mt-6">
+          <div className="flex flex-wrap items-baseline justify-between gap-2 mb-2">
+            <div className="text-sm font-semibold" style={{ color: t.text }}>
+              Historique Degiro <span className="text-xs font-normal" style={{ color: t.textMuted }}>
+                · {history.length} opérations du {new Date(ds[0]).toLocaleDateString("fr-FR")} au {new Date(ds[ds.length - 1]).toLocaleDateString("fr-FR")}
+              </span>
+            </div>
+            <DeleteButton title="Effacer l'historique Degiro (double clic)" onConfirm={onClear} />
+          </div>
+          <div className="flex flex-wrap gap-4 text-xs mb-3" style={{ color: t.textMuted }}>
+            <span>Frais de courtage : <b style={{ color: t.text, ...NUM }}>{fmtEURcents(frais)}</b></span>
+            <span>Intérêts : <b style={{ color: t.text, ...NUM }}>{fmtEURcents(interets)}</b></span>
+            {dividendes !== 0 && <span>Dividendes nets : <b style={{ color: t.text, ...NUM }}>{fmtEURcents(dividendes)}</b></span>}
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr style={{ borderBottom: `1px solid ${t.border}` }}>
+                  {["Date", "Opération", "Titre", "Quantité", "Cours", "Montant €", "Frais €"].map((h) => (
+                    <th key={h} className="text-left font-normal py-2 px-2" style={{ color: t.textMuted }}>{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {shown.map((o) => (
+                  <tr key={o.id} style={{ borderBottom: `1px solid ${t.border}` }}>
+                    <td className="py-1.5 px-2 whitespace-nowrap" style={{ color: t.textMuted }}>{new Date(o.d).toLocaleDateString("fr-FR")}</td>
+                    <td className="py-1.5 px-2" style={{ color: o.type === "achat" ? t.accent : o.type === "vente" ? t.gain : t.textMuted }}>{DEGIRO_TYPES[o.type] || o.type}</td>
+                    <td className="py-1.5 px-2" style={{ color: t.text }} title={o.desc || o.isin || ""}>{o.name}</td>
+                    <td className="py-1.5 px-2" style={{ color: t.text, ...NUM }}>{o.qty ? fmtNb(o.qty, 4) : ""}</td>
+                    <td className="py-1.5 px-2 whitespace-nowrap" style={{ color: t.text, ...NUM }}>{o.price ? `${fmtNb(o.price, 4)} ${o.cur}` : ""}</td>
+                    <td className="py-1.5 px-2 whitespace-nowrap" style={{ color: t.text, ...NUM }}>{o.eur === null ? `${o.cur}` : fmtEURcents(o.eur)}</td>
+                    <td className="py-1.5 px-2 whitespace-nowrap" style={{ color: t.textMuted, ...NUM }}>{o.fees ? fmtEURcents(o.fees) : ""}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {history.length > 50 && (
+            <button onClick={() => setAll((v) => !v)} className="text-xs mt-2" style={{ color: t.accent }}>
+              {all ? "Afficher les 50 plus récentes" : `Afficher les ${history.length} opérations`}
+            </button>
+          )}
         </div>
       );
     }
@@ -5039,6 +5214,7 @@ Méthode de calcul de l'application :
       const [themeName, setThemeName] = useState("dark");
       const t = THEMES[themeName];
       const [positions, setPositions] = useState(stockPositions);
+      const [degiroHistory, setDegiroHistory] = useState([]);
       const [monthly, setMonthly] = useState(initialMonthlySnapshots);
       // Suivi hebdo retiré (pas fiable) : les anciens points sont conservés tels quels dans la sauvegarde,
       // mais ne sont plus affichés ni utilisés dans les calculs.
@@ -5104,6 +5280,7 @@ Méthode de calcul de l'application :
                 }
               }
               if (saved.weekly) setWeeklyArchive(saved.weekly);
+              if (saved.degiro) setDegiroHistory(saved.degiro);
               if (saved.transfers) setTransfers(saved.transfers);
               if (saved.recurringTransfers) setRecurringTransfers(saved.recurringTransfers);
               if (saved.budget) {
@@ -5135,6 +5312,7 @@ Méthode de calcul de l'application :
               positions,
               monthly,
               weekly: weeklyArchive,
+              degiro: degiroHistory,
               transfers,
               recurringTransfers,
               // Budget (opérations bancaires + catégories apprises) : dans le même document, seul autorisé en écriture
@@ -5157,7 +5335,7 @@ Méthode de calcul de l'application :
           }
         }, 800); 
         return () => clearTimeout(delai);
-      }, [positions, monthly, weeklyArchive, transfers, recurringTransfers, budgetTx, budgetRules, budgetLimits, customCats, forecast, loaded]);
+      }, [positions, monthly, weeklyArchive, degiroHistory, transfers, recurringTransfers, budgetTx, budgetRules, budgetLimits, customCats, forecast, loaded]);
 
       const handleBudgetImport = async (files) => {
         const batches = []; // une liste d'opérations par fichier
@@ -5292,7 +5470,7 @@ Méthode de calcul de l'application :
       };
 
       const handleExport = () => {
-        const payload = { positions, monthly, weekly: weeklyArchive, transfers, recurringTransfers, budget: { transactions: budgetTx, rules: budgetRules, limits: budgetLimits, categories: customCats, forecast }, seedVersion: SEED_VERSION, exportedAt: new Date().toISOString() };
+        const payload = { positions, monthly, weekly: weeklyArchive, degiro: degiroHistory, transfers, recurringTransfers, budget: { transactions: budgetTx, rules: budgetRules, limits: budgetLimits, categories: customCats, forecast }, seedVersion: SEED_VERSION, exportedAt: new Date().toISOString() };
         const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
@@ -5311,6 +5489,7 @@ Méthode de calcul de l'application :
           if (data.positions) setPositions(data.positions);
           if (data.monthly) setMonthly(data.monthly);
           if (data.weekly) setWeeklyArchive(data.weekly);
+          if (data.degiro) setDegiroHistory(data.degiro);
           if (data.transfers) setTransfers(data.transfers);
           if (data.recurringTransfers) setRecurringTransfers(data.recurringTransfers);
           if (data.budget?.transactions) setBudgetTx(data.budget.transactions);
@@ -5411,6 +5590,24 @@ Méthode de calcul de l'application :
       const handleAddRecurring = (rt) => setRecurringTransfers((rts) => [...rts, rt]);
       const handleToggleRecurring = (id) => setRecurringTransfers((rts) => rts.map((rt) => (rt.id === id ? { ...rt, active: !rt.active } : rt)));
       const handleDeleteRecurring = (id) => setRecurringTransfers((rts) => rts.filter((rt) => rt.id !== id));
+      // Export Degiro « Compte » : historique cumulé d'un import à l'autre ; positions recalculées s'il est complet
+      const handleImportDegiro = (parsed, accountId) => {
+        const { history, fresh } = mergeDegiroHistory(degiroHistory, parsed.ops);
+        setDegiroHistory(history);
+        const du = (d) => new Date(d).toLocaleDateString("fr-FR");
+        const parts = [`${fresh} nouvelle${fresh > 1 ? "s" : ""} opération${fresh > 1 ? "s" : ""} Degiro (du ${du(parsed.from)} au ${du(parsed.to)})`];
+        if (parsed.ops.length > fresh) parts.push(`${parsed.ops.length - fresh} déjà connue${parsed.ops.length - fresh > 1 ? "s" : ""}`);
+        if (parsed.cash) parts.push(`solde espèces au ${du(parsed.cash.d)} : ${fmtEURcents(parsed.cash.eur)}`);
+        const { positions: pos, manquants } = degiroPositions(history, positions, accountId);
+        let warn = "";
+        if (manquants.length) {
+          warn = `Positions non modifiées : l'historique commence le ${du(history[history.length - 1].d)} et contient des ventes de titres achetés avant (${manquants.slice(0, 5).join(", ")}${manquants.length > 5 ? "…" : ""}). Importez l'export « Compte » depuis l'ouverture du compte (ou l'export « Portefeuille ») pour avoir les positions.`;
+        } else if (pos.length) {
+          setPositions((prev) => [...prev.filter((p) => p.accountId !== accountId), ...pos]);
+          parts.push(`${pos.length} position${pos.length > 1 ? "s" : ""} recalculée${pos.length > 1 ? "s" : ""} pour ${accounts.find((a) => a.id === accountId)?.name}`);
+        }
+        return { info: parts.join(" · "), warn };
+      };
       const handleImportPositions = (accountId, newPositions) =>
         setPositions((prev) => [...prev.filter((p) => p.accountId !== accountId), ...newPositions]);
 
@@ -5817,11 +6014,12 @@ Méthode de calcul de l'application :
 
               {tab === "positions" && (
                 <Panel title={`Positions boursières (${positions.length} lignes)`}>
-                  <PositionsImport onImport={handleImportPositions} />
+                  <PositionsImport onImport={handleImportPositions} onImportDegiro={handleImportDegiro} />
                   <PositionsTable
                     positions={positions}
                     onUpdate={(id, patch) => setPositions((prev) => prev.map((p) => (p.id === id ? { ...p, ...patch } : p)))}
                   />
+                  {degiroHistory.length > 0 && <DegiroHistory history={degiroHistory} onClear={() => setDegiroHistory([])} />}
                 </Panel>
               )}
 
